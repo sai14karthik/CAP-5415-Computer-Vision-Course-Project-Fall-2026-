@@ -1,0 +1,11 @@
+data/
+outputs/
+__pycache__/
+*.pyc
+.DS_Store
+*.aux
+*.log
+*.out
+*.bbl
+*.blg
+*.synctex.gz
