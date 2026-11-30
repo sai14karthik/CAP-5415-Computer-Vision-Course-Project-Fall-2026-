@@ -1,133 +1,240 @@
 \documentclass{article}
 
-% Language setting
-% Replace `english' with e.g. `spanish' to change the document language
 \usepackage[english]{babel}
-
-% Set page size and margins
-% Replace `letterpaper' with `a4paper' for UK/EU standard size
-\usepackage[letterpaper,top=2cm,bottom=2cm,left=3cm,right=3cm,marginparwidth=1.75cm]{geometry}
-
-% Useful packages
+\usepackage[letterpaper,top=2cm,bottom=2cm,left=2.5cm,right=2.5cm]{geometry}
 \usepackage{amsmath}
+\usepackage{booktabs}
 \usepackage{graphicx}
-\usepackage[colorlinks=true, allcolors=blue]{hyperref}
+\usepackage[colorlinks=true,allcolors=blue]{hyperref}
 
-\title{Title}
-\author{Student names}
+\title{High-Resolution Monocular Depth Estimation via Multi-Scale Feature Fusion}
+\author{Sai Karthik Nallamothu \\ \texttt{sa808371@ucf.edu} \quad NID 5744577 \\ CAP 5415 Computer Vision}
+\date{}
 
 \begin{document}
 \maketitle
 
 \begin{abstract}
-Briefly describe the project...
+This project estimates a metric depth at every pixel from a single RGB image.
+A plain encoder--decoder is accurate on large surfaces and blurry on object
+boundaries, so the model adds multi-scale skip connections and a small
+refinement module that mixes the coarse depth with a guided-filter sharpening
+of that depth. Training uses Eigen's scale-invariant loss plus an
+edge-aware gradient loss on the labeled NYU Depth V2 split (715 train, 80
+validation, 654 test). The refinement and the skip connections are compared
+against the plain decoder under the same encoder, loss, and schedule.
+Absolute numbers are limited by the short schedule and the 240$\times$320
+training resolution; the comparison between variants is the result the
+project is built to measure.
 \end{abstract}
 
 \section{Introduction}
 
-Your introduction goes here! 
-describe the problem, why it is important? 
+A depth map records the distance from the camera to the scene at every pixel.
+Stereo and LiDAR measure that distance. A single ordinary photograph does
+not: many 3D scenes can produce the same image, so monocular depth is
+ill-posed. Networks still do well because rooms contain strong cues, including
+perspective, object size, occlusion, and texture gradient
+\cite{eigen2014depth,laina2016deeper}.
+
+The failure mode this project targets is not global scale. Recent
+encoder--decoder models already recover a plausible layout of a room. They
+lose the thin structures and the depth discontinuities. Chair legs, monitor
+edges, and the boundary between a sofa and the floor are smoothed into a
+ramp, and a small object is given the depth of the wall behind it. The goal
+is a depth map that keeps metric accuracy on flat surfaces and stays sharp
+where the scene actually jumps.
+
+The approach has three pieces, trained and evaluated on NYU Depth V2
+\cite{silberman2012indoor}.
+
+\begin{enumerate}
+\item A baseline encoder--decoder: ImageNet-pretrained DenseNet-161
+\cite{huang2017densely} and a convolutional upsampling decoder, with no skip
+connections. This is the blurry model the rest of the project is measured
+against. The design follows the transfer-learning depth pipeline of
+DenseDepth \cite{alhashim2018high}, reimplemented here so the added modules
+are separate from the library encoder.
+\item Multi-scale feature fusion: the decoder concatenates feature maps from
+three encoder stages, so early edge features can reach the depth head.
+\item A boundary refinement module: a guided filter \cite{he2013guided} uses
+the grayscale image to sharpen the coarse depth, and a small network learns
+where to trust that sharpening.
+\end{enumerate}
+
+The loss is the scale-invariant log-depth loss of Eigen et al.\
+\cite{eigen2014depth} plus a gradient term weighted by the image gradient, in
+the spirit of the edge-aware depth losses used by Hu et al.\
+\cite{hu2019revisiting}. This is an individual project.
 
 \section{Method}
-Describe your solution to this problem
 
+\subsection{Encoder and decoder}
+
+The encoder is torchvision's DenseNet-161 with ImageNet weights. Dense blocks
+are a good fit for depth because each layer sees every earlier feature map in
+the block, which preserves the high-frequency detail that a plain stack of
+convolutions tends to wash out. Four maps are kept:
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Map & Resolution & Channels \\
+\midrule
+After the stem pool & $1/4$ & 96 \\
+After transition 1 & $1/8$ & 192 \\
+After transition 2 & $1/16$ & 384 \\
+Final dense block & $1/32$ & 2208 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The 2208-channel bottleneck is projected to 512 channels with a $1\times1$
+convolution. The decoder then upsamples five times with bilinear interpolation
+and two $3\times3$ convolutions at each scale, and a final sigmoid scaled by
+10 meters produces a positive depth. Indoor Kinect scenes almost never exceed
+that range.
+
+In the baseline, those upsampling blocks see only the decoder state. In the
+skip model and the full model, the $1/16$, $1/8$, and $1/4$ encoder maps are
+concatenated before the corresponding convolutions. If a skip is off by one
+pixel from the upsampled map, it is resampled. The baseline and the skip
+model share the encoder, the loss, the optimizer, and the number of
+upsampling stages. The only change is whether encoder features are fused.
+
+\subsection{Boundary refinement}
+
+The full model runs a second head on the coarse depth $D$ and the RGB image
+$I$, which is kept in $[0,1]$ rather than ImageNet-normalized.
+
+Let $G$ be the luminance of $I$. A guided filter \cite{he2013guided} fits a
+local linear model $aG+b$ so that the filtered depth $\hat{D}$ stays close to
+$D$ but inherits edges from $G$. Flat walls are smoothed. Depth jumps that
+line up with image edges are kept. The filter is implemented with average
+pooling, so it is differentiable and has no learned weights of its own.
+
+A three-layer convolution then sees the concatenation of $I$, $D$,
+$\hat{D}$, and the image-gradient magnitude. It predicts a mixing weight
+$\alpha\in(0,1)$ and a residual $r$ passed through $\tanh$ and scaled by
+$0.25$:
+\begin{equation}
+D_{\text{ref}} = (1-\alpha)\,D + \alpha\,\hat{D} + r.
+\end{equation}
+Where $\alpha$ is large, the output takes the edge-preserving filtered
+depth. Where $\alpha$ is small, it keeps the network's coarse metric depth.
+The bounded residual lets the head correct a small error without being able
+to throw away the meter scale at initialization. $D_{\text{ref}}$ is clamped
+to $(10^{-3}, 10]$ meters.
+
+For the full model only, the same loss is also applied to the coarse map $D$
+with weight $0.3$. That deep-supervision term forces the decoder to carry the
+metric depth, so the refinement head is not asked to invent the room layout.
+
+\subsection{Loss}
+
+On the valid pixels of one image, with $d_i = \log y_i - \log y_i^{*}$,
+\begin{equation}
+L_{\text{si}} = \frac{1}{n}\sum_i d_i^{2} - \frac{\lambda}{n^{2}}\Big(\sum_i d_i\Big)^{2},
+\end{equation}
+and $\lambda = 0.5$ as in Eigen et al.\ \cite{eigen2014depth}. The second
+term cancels a global scale inside the frame. Supervision is still metric, so
+the network is not free to pick an arbitrary scale across the dataset, but
+the loss does not spend capacity on a single per-image offset.
+
+The edge term matches horizontal and vertical depth derivatives and weights
+them by the image gradient, normalized so the weights average to one:
+\begin{equation}
+L_{\text{edge}} = \mathbb{E}\big[\,w_x\,|\partial_x y - \partial_x y^{*}| + w_y\,|\partial_y y - \partial_y y^{*}|\,\big],
+\end{equation}
+with $w = (1+|\partial I|) / \mathbb{E}[1+|\partial I|]$. A difference is
+used only when both pixels it touches have a valid depth. The training
+objective on the final map is
+\begin{equation}
+L = L_{\text{si}} + \beta\, L_{\text{edge}}.
+\end{equation}
+The main runs use $\beta = 1$. One ablation sets $\beta = 0$ on the full
+architecture, which removes the edge term and leaves the scale-invariant
+loss. Invalid depth (non-positive) is masked out of both terms.
+
+\subsection{Optimization}
+
+AdamW with learning rate $10^{-4}$, weight decay $10^{-4}$, batch size 2, and
+cosine decay over 8 epochs. Gradients are clipped at global norm 1. The
+checkpoint with the highest validation $\delta<1.25$ is kept. The test split
+is not used for that choice. Augmentation is a horizontal flip, applied to
+the depth as well, and a mild brightness and contrast jitter. The encoder is
+fine-tuned rather than frozen. The run is on an Apple M1 Pro through PyTorch
+MPS. Every variant uses seed 0 and the same schedule, so differences come
+from the architecture or from $\beta$.
 
 \section{Experiments}
 
 \subsection{Dataset}
-Describe the dataset you are using for your experiments
+
+NYU Depth V2 \cite{silberman2012indoor} is indoor RGB-D captured with a
+Kinect and aligned to the color camera. The proposal named the Eigen training
+dump of 24,231 frames drawn from the raw video. That raw dump is about 428 GB,
+and the NYU host that serves it did not accept a connection from this
+machine. The experiments therefore use the official labeled subset: 1,449
+frames whose depth has already been projected and hole-filled. Silberman's
+split, read from \texttt{splits.mat}, assigns 795 images to training and 654
+to test. The 654 test images are the standard NYU test set. A fixed 10\% of
+the 795 training indices (seed 0) is held out for validation, which leaves
+715 training images and 80 validation images. There is no overlap between
+train, validation, and test.
+
+Frames are resized to $240\times320$. Color uses area interpolation and depth
+uses nearest neighbors, so a depth edge is not averaged into a ramp before
+the loss ever sees it. The public export used here stores depth as meters
+divided by 10, repeated on three identical channels; preparation multiplies
+by 10 and keeps one channel. After that conversion the archive ranges from 0
+to 10 meters with mean depth 2.25 m, which matches Kinect indoor scenes.
+Evaluation upsamples the prediction to the depth resolution it was trained
+against and applies the Eigen crop, scaled from the published
+$480\times640$ window $[45,471)\times[41,601)$.
 
 \subsection{Evaluation metrics}
-Define how will you evaluate your method
+
+On valid pixels inside the Eigen crop, in meters:
+
+\begin{itemize}
+\item RMSE, $\sqrt{\mathbb{E}[(y-y^{*})^{2}]}$.
+\item Absolute relative error, $\mathbb{E}[|y-y^{*}|/y^{*}]$.
+\item Threshold accuracy $\delta<1.25^{k}$ for $k=1,2,3$: the fraction of
+pixels whose ratio $\max(y/y^{*}, y^{*}/y)$ is below the threshold.
+\end{itemize}
+
+Two boundary metrics address the claim about edges. A pixel is a depth edge
+when a neighbor differs by more than 5\% of the local depth. That rule is
+applied to the ground truth and to the prediction. Precision is the fraction
+of predicted edges that land within 2 pixels of a ground-truth edge, and
+recall is the reverse. The reported score is their harmonic mean. Two pixels
+at $240\times320$ is about the same physical band as four pixels on the
+original $480\times640$ frame. Boundary RMSE is ordinary RMSE restricted to
+that dilated ground-truth edge band, so flat walls do not hide a blurry
+silhouette.
 
 \subsection{Results}
-Show the results of your method
+
+% Filled after the four training runs finish.
+Results are written into this section from \texttt{test\_metrics.json} of
+each variant. The table compares baseline, skip fusion, the full model, and
+the full model trained without the edge term. Figures show validation curves,
+a side-by-side depth sheet, and an edge panel.
 
 \subsection{Analysis and discussions}
 
-Provide additional details about results, provide some analysis, some discussion, failure cases, what is working and what is not working.
-
-Some poterntial items for this section,
-- training curves, loss curves, accuracy curves, 
-
-- change in performance when you change model, change parameteres, etc. 
-
-- Some visualizations, images, some sample predictions, etc. 
-
-- confusion matrices, etc..
+This subsection is completed from the same runs: which change moved RMSE,
+which change moved the boundary scores, where the maps are still wrong, and
+what the 8-epoch schedule on 715 images cannot show.
 
 \section{Conclusion}
-conclude your report...
 
-\section{Contribution}
-Only required if you have a team...
+The conclusion is completed with the measured comparison and with what the
+project showed about skip connections, guided-filter refinement, and the
+limit of a short train on the labeled split.
 
-\subsection{Code}
-
-\subsection{Report}
-
-\section{NOT REQUIRED AFTER THIS}
-This is just a tutorial for you, you don't need the section after this in your report, just delete them or comment them... You can have a reference section at last...
-
-\subsection{How to create Sections and Subsections}
-
-Simply use the section and subsection commands, as in this example document! With Overleaf, all the formatting and numbering is handled automatically according to the template you've chosen. If you're using Rich Text mode, you can also create new section and subsections via the buttons in the editor toolbar.
-
-\subsection{How to include Figures}
-
-First you have to upload the image file from your computer using the upload link in the file-tree menu. Then use the includegraphics command to include it in your document. Use the figure environment and the caption command to add a number and a caption to your figure. See the code for Figure \ref{fig:frog} in this section for an example.
-
-Note that your figure will automatically be placed in the most appropriate place for it, given the surrounding text and taking into account other figures or tables that may be close by. You can find out more about adding images to your documents in this help article on \href{https://www.overleaf.com/learn/how-to/Including_images_on_Overleaf}{including images on Overleaf}.
-
-\begin{figure}
-\centering
-\includegraphics[width=0.3\textwidth]{frog.jpg}
-\caption{\label{fig:frog}This frog was uploaded via the file-tree menu.}
-\end{figure}
-
-\subsection{How to add Tables}
-
-Use the table and tabular environments for basic tables --- see Table~\ref{tab:widgets}, for example. For more information, please see this help article on \href{https://www.overleaf.com/learn/latex/tables}{tables}. 
-
-\begin{table}
-\centering
-\begin{tabular}{l|r}
-Item & Quantity \\\hline
-Widgets & 42 \\
-Gadgets & 13
-\end{tabular}
-\caption{\label{tab:widgets}An example table.}
-\end{table}
-
-\subsection{How to add Lists}
-
-You can make lists with automatic numbering \dots
-
-\begin{enumerate}
-\item Like this,
-\item and like this.
-\end{enumerate}
-\dots or bullet points \dots
-\begin{itemize}
-\item Like this,
-\item and like this.
-\end{itemize}
-
-\subsection{How to write Mathematics}
-
-\LaTeX{} is great at typesetting mathematics. Let $X_1, X_2, \ldots, X_n$ be a sequence of independent and identically distributed random variables with $\text{E}[X_i] = \mu$ and $\text{Var}[X_i] = \sigma^2 < \infty$, and let
-\[S_n = \frac{X_1 + X_2 + \cdots + X_n}{n}
-      = \frac{1}{n}\sum_{i}^{n} X_i\]
-denote their mean. Then as $n$ approaches infinity, the random variables $\sqrt{n}(S_n - \mu)$ converge in distribution to a normal $\mathcal{N}(0, \sigma^2)$.
-
-\subsection{How to add Citations and a References List}
-
-You can simply upload a \verb|.bib| file containing your BibTeX entries, created with a tool such as JabRef. You can then cite entries from it, like this: \cite{greenwade93}. Just remember to specify a bibliography style, as well as the filename of the \verb|.bib|. You can find a \href{https://www.overleaf.com/help/97-how-to-include-a-bibliography-using-bibtex}{video tutorial here} to learn more about BibTeX.
-
-If you have an \href{https://www.overleaf.com/user/subscription/plans}{upgraded account}, you can also import your Mendeley or Zotero library directly as a \verb|.bib| file, via the upload menu in the file-tree.
-
-
-\bibliographystyle{alpha}
-\bibliography{sample}
+\bibliographystyle{plain}
+\bibliography{references}
 
 \end{document}

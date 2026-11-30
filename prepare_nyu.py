@@ -81,13 +81,30 @@ def _depth_hw(array: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(depth)
 
 
+def _frame_index(path: Path) -> int:
+    """Parse ``12_condition.jpg`` or ``12.png`` down to the integer frame id."""
+    stem = path.stem
+    if stem.endswith("_condition"):
+        stem = stem[: -len("_condition")]
+    return int(stem)
+
+
+def _rgb_paths(folder: Path) -> list[Path]:
+    """RGB frames in index order. The 1,449-frame export uses JPEG names."""
+    paths = list(folder.glob("*_condition.jpg")) + list(folder.glob("*_condition.jpeg"))
+    if not paths:
+        paths = list(folder.glob("*.png")) + list(folder.glob("*.jpg"))
+    paths.sort(key=_frame_index)
+    return paths
+
+
 def prepare_from_export(export_dir: str, split_path: str, out_path: str, height: int, width: int, val_fraction: float, seed: int) -> None:
     """Build the archive from the numbered PNG/HDF5 export of the labeled set.
 
-    The export used when the NYU host is unreachable stores one RGB PNG per
-    frame in ``conditions/`` and one HDF5 depth map per frame in ``images/``,
-    both named ``{index}.*`` for indices ``0 .. 1448``. Those indices are the
-    labeled-set order, so ``splits.mat`` applies directly.
+    The export used when the NYU host is unreachable stores one RGB file per
+    frame in ``conditions/`` (``{index}_condition.jpg`` or ``{index}.png``)
+    and one HDF5 depth map per frame in ``images/{index}.h5``. Indices run
+    from 0 through 1448 in labeled-set order, so ``splits.mat`` applies.
 
     Depth in that export is metric depth divided by 10 (the same scale as the
     8-bit preview PNGs, which are ``meters / 10 * 255``). Values that are
@@ -98,20 +115,23 @@ def prepare_from_export(export_dir: str, split_path: str, out_path: str, height:
         children = [path for path in root.iterdir() if path.is_dir()]
         if len(children) == 1 and (children[0] / "conditions").is_dir():
             root = children[0]
-    rgb_paths = sorted((root / "conditions").glob("*.png"), key=lambda path: int(path.stem))
+    rgb_paths = _rgb_paths(root / "conditions")
     if len(rgb_paths) != 1449:
         raise RuntimeError(f"Expected 1449 RGB frames in {root / 'conditions'}, found {len(rgb_paths)}.")
     train_idx, test_idx, val_idx = _split_indices(split_path, val_fraction, seed)
     images = np.empty((1449, height, width, 3), dtype=np.uint8)
     depths = np.empty((1449, height, width), dtype=np.float32)
     for rgb_path in tqdm(rgb_paths, desc="prepare"):
-        index = int(rgb_path.stem)
+        index = _frame_index(rgb_path)
         depth_path = root / "images" / f"{index}.h5"
         if not depth_path.is_file():
             raise FileNotFoundError(depth_path)
         rgb = cv2.cvtColor(cv2.imread(str(rgb_path), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
         with h5py.File(depth_path, "r") as handle:
             depth = np.asarray(handle["depth"], dtype=np.float32)
+        # The export repeats the same depth on three channels. Keep one.
+        if depth.ndim == 3:
+            depth = depth[..., 0]
         if float(np.nanmax(depth)) <= 1.5:
             depth = depth * 10.0
         images[index] = cv2.resize(rgb, (width, height), interpolation=cv2.INTER_AREA)

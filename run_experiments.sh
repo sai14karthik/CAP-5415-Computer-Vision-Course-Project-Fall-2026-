@@ -32,4 +32,9 @@ train_one skips 1.0 outputs/skips
 train_one full 1.0 outputs/full
 train_one full 0.0 outputs/full_no_edge
 
+python3 -u evaluate.py \
+  --checkpoint outputs/full/best.pt \
+  --baseline outputs/baseline/best.pt \
+  --output outputs/comparison
+
 echo "All four runs finished."
