@@ -56,10 +56,10 @@ Do not put the dataset in the submission zip. `prepare_nyu.py` writes `data/nyu_
 ## Train
 
 ```bash
-python3 train.py --variant baseline --epochs 10 --batch-size 2 --output outputs/baseline
-python3 train.py --variant skips --epochs 10 --batch-size 2 --output outputs/skips
-python3 train.py --variant full --epochs 10 --batch-size 2 --output outputs/full
-python3 train.py --variant full --edge-weight 0 --epochs 10 --batch-size 2 --output outputs/full_no_edge
+python3 train.py --variant baseline --epochs 8 --batch-size 2 --output outputs/baseline
+python3 train.py --variant skips --epochs 8 --batch-size 2 --output outputs/skips
+python3 train.py --variant full --epochs 8 --batch-size 2 --output outputs/full
+python3 train.py --variant full --edge-weight 0 --epochs 8 --batch-size 2 --output outputs/full_no_edge
 ```
 
 Each run saves `best.pt` (highest validation δ < 1.25), `last.pt`, `history.json`, and `curves.png`. The full model uses a deep-supervision weight of 0.3 on the coarse depth. Pass `--coarse-weight 0` to turn that off.
