@@ -1,6 +1,6 @@
 # High-Resolution Monocular Depth Estimation via Multi-Scale Feature Fusion
 
-CAP 5415 Computer Vision, Fall 2026. Individual project.
+CAP 5415 Computer Vision, Fall 2026.
 
 Sai Karthik Nallamothu  
 Email: sa808371@ucf.edu  
